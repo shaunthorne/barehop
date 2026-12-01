@@ -1,0 +1,41 @@
+---
+- name: Execute upstream stage if not finished
+  when: not (awg_ready | bool)
+  block:
+    - name: Run pinned installer (output hidden to protect generated secrets)
+      ansible.builtin.command:
+        argv:
+          - bash
+          - "{{ staging }}/install_amneziawg.sh"
+          - --yes
+          - --no-reboot
+          - --disallow-ipv6
+          - --route-all
+          - "--subnet={{ vpn_subnet }}"
+          - "--endpoint={{ ansible_host }}"
+      register: upstream_result
+      no_log: true
+      failed_when: false
+
+    - name: Check installer exit code
+      ansible.builtin.assert:
+        that:
+          - upstream_result.rc is defined
+          - upstream_result.rc in [0, 75]
+        fail_msg: "Upstream installer failed (rc={{ upstream_result.rc | default('unknown') }}). Inspect its logs on {{ inventory_hostname }}. No forced reinstall."
+
+    - name: Limit reboot count
+      ansible.builtin.assert:
+        that: install_attempt | int <= 5
+        fail_msg: "Upstream requests more than five reboots."
+      when: upstream_result.rc == 75
+
+    - name: Reboot when requested by upstream
+      ansible.builtin.reboot:
+        reboot_timeout: 300
+        post_reboot_delay: 10
+      when: upstream_result.rc == 75
+
+    - name: Record successful exit
+      ansible.builtin.set_fact:
+        awg_ready: "{{ upstream_result.rc == 0 }}"

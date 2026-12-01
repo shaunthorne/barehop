@@ -1,11 +1,41 @@
 # Barehop
-Minimal PowerShell deployment of a two-server AmneziaWG cascade (RU direct / other IPv4 via exit).
 
-Experimental MVP for two clean, dedicated Debian 13 or Ubuntu 24.04 VPS with public IPv4, systemd and root SSH. PowerShell 7 and OpenSSH on the controller. No Docker or management daemon.
-Upstream: https://github.com/bivlked/amneziawg-installer (v6.4.1), including its CASCADE.md routing script. The upstream installer changes kernel, firewall and system settings; do not run on a production/shared server. Use provider console access as a fallback.
+Minimal Ansible playbook for a two-server AmneziaWG cascade: RU destinations direct from entry, other IPv4 via exit. No management daemon, Docker, PowerShell wrapper or permanent Barehop directory on VPS.
 
-Run `pwsh -File ./barehop.ps1`. Supply two public IPv4 addresses and non-overlapping VPN networks in CIDR (e.g. 172.16.17.0/24 and 172.16.61.0/24). SSH port 22 for MVP. A dedicated SSH key is created in ~/.ssh if needed; install its public key manually as prompted and verify host fingerprints against the provider console. No password storage or automatic SSH configuration changes.
+## Requirements
 
-The installer uses --yes --no-reboot and treats exit 75 as a reboot request, waiting for a different boot ID before resuming. Nodes are installed sequentially to keep console output simple. A failed stage stops deployment; rerun with the same inputs. No forced reinstall. The guide's IPv4-only setup disables IPv6 on both servers. Do not use this on IPv6-dependent VPS.
+- Ansible Core 2.16+ on Linux or WSL 2 (controller).
+- Two clean dedicated Debian 13 / Ubuntu 24.04 VPS, public IPv4 on the interface, systemd, Python 3, kernel-capable virtualization. Keep provider console access: upstream changes kernel, firewall and IPv6 settings. This is not a migration of existing VPN infrastructure.
+- SSH key access, root by default. Verify host fingerprints before deployment with regular SSH. For a sudo account use the option below; never disable host-key checking. No automatic key generation or SSH server edits.
 
-After deployment, create ordinary client profiles on entry using upstream manage_amneziawg.sh. Test from a real client against a Russian and a foreign IP, and repeat after reboot and exit outage. The MVP has not been tested on live VPS; do not rely on it for leak-sensitive traffic until these tests pass. No automatic teardown.
+In WSL:
+
+    sudo apt update
+    sudo apt install ansible-core git
+    git clone https://github.com/shaunthorne/barehop.git
+    cd barehop
+    ansible-playbook deploy.yml
+
+The playbook asks for entry/exit public IPv4 and two RFC1918 VPN networks (/16–/28). Example defaults: 172.16.17.0/24 and 172.16.61.0/24.
+
+For a non-root user with sudo:
+
+    ansible-playbook deploy.yml -e barehop_user=admin -K
+
+For different users, use -e entry_user=... -e exit_user=... (a single -K password is shared; use Ansible Vault/inventory vars if distinct credentials are required). For a specific identity, use --private-key ~/.ssh/id_ed25519. SSH port 22 by default; SSH config can override connection settings.
+
+## Implementation
+
+Upstream installer and CASCADE.md are pinned to v6.4.1 commit b24191ba525e3ca894408bec0b718f58495403dd: https://github.com/bivlked/amneziawg-installer. No fork of the routing algorithm: the playbook extracts the pinned script from the guide and substitutes the two parameters. Upstream's own auxiliary downloads follow its release configuration.
+
+Both nodes are checked first, then installation tasks run on both hosts. --yes --no-reboot exit code 75 triggers ansible.builtin.reboot; maximum five reboots per run. Unexpected codes stop deployment. No --force or automatic downgrade. If interrupted, rerun with identical inputs after inspecting upstream state; incomplete or foreign configurations may need manual intervention. Legacy PowerShell deployments are deliberately rejected.
+
+The exit peer is created using upstream manage_amneziawg.sh; the key-bearing config is transferred with no_log and no persistent controller file. The entry retains the normal AWG configuration, upstream routing script, systemd service/timer and an inline boot guard. IPv6 is disabled per upstream's IPv4-only cascade guide. Table 100, mark 0x1 and ipset ru are reserved for the cascade. Do not use on shared routers.
+
+## Verify
+
+After deployment, create a client on entry:
+
+    sudo bash /root/awg/manage_amneziawg.sh add my-client
+
+Use a real VPN client to confirm RU/foreign egress IPs, and repeat after reboot and exit tunnel outage. The playbook checks inner peer reachability, marked route and guard, not client egress. This is experimental and has not been tested on live VPS. Do not rely on it for leak-sensitive traffic until those tests pass. No automatic teardown.

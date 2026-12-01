@@ -1,0 +1,200 @@
+---
+- name: Read cascade parameters
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_prompt:
+    - name: entry_ip
+      prompt: ENTRY public IPv4
+      private: false
+    - name: entry_subnet
+      prompt: ENTRY VPN network (CIDR)
+      default: 172.16.17.0/24
+      private: false
+    - name: exit_ip
+      prompt: EXIT public IPv4
+      private: false
+    - name: exit_subnet
+      prompt: EXIT VPN network (CIDR)
+      default: 172.16.61.0/24
+      private: false
+  tasks:
+    - name: Validate and normalize IPv4 inputs
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - -c
+          - |
+            import ipaddress as ip, json, sys
+            a, b = [ip.IPv4Address(x) for x in (sys.argv[1], sys.argv[3])]
+            n, m = [ip.IPv4Network(x, strict=True) for x in (sys.argv[2], sys.argv[4])]
+            if a == b or not all(x.is_global for x in (a,b)):
+                sys.exit("Two distinct public IPv4 addresses required")
+            if n.overlaps(m) or any(x in y for x in (a,b) for y in (n,m)):
+                sys.exit("Overlapping addresses/networks")
+            private = [ip.IPv4Network(x) for x in ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16")]
+            for net in (n,m):
+                if not 16 <= net.prefixlen <= 28 or not any(net.subnet_of(p) for p in private):
+                    sys.exit("VPN networks must be RFC1918 /16-/28 (room for upstream peers)")
+            print(json.dumps([dict(address=str(addr), subnet=str(net),
+              gateway=str(net.network_address+1), prefix=net.prefixlen)
+              for addr,net in ((a,n),(b,m))]))
+          - "{{ entry_ip }}"
+          - "{{ entry_subnet }}"
+          - "{{ exit_ip }}"
+          - "{{ exit_subnet }}"
+      register: validated
+      changed_when: false
+
+    - name: Set deployment inputs
+      ansible.builtin.set_fact:
+        nodes: "{{ validated.stdout | from_json }}"
+
+    - name: Explain scope
+      ansible.builtin.debug:
+        msg: "Dedicated VPS only. Upstream changes kernel, firewall and IPv6 settings. Keep provider console access. {{ nodes[0].address }} -> {{ nodes[1].address }}"
+
+    - name: Add nodes to in-memory inventory
+      ansible.builtin.add_host:
+        name: "{{ item.role }}"
+        groups: [cascade_nodes]
+        ansible_host: "{{ item.node.address }}"
+        ansible_connection: ssh
+        ansible_user: "{{ item.user }}"
+        ansible_become: "{{ item.user != 'root' }}"
+        ansible_become_method: sudo
+        vpn_subnet: "{{ item.node.subnet }}"
+        vpn_gateway: "{{ item.node.gateway }}"
+        vpn_prefix: "{{ item.node.prefix }}"
+      loop:
+        - role: entry_node
+          node: "{{ nodes[0] }}"
+          user: "{{ entry_user | default(barehop_user | default('root')) }}"
+        - role: exit_node
+          node: "{{ nodes[1] }}"
+          user: "{{ exit_user | default(barehop_user | default('root')) }}"
+
+- name: Preflight both VPS before changing either
+  hosts: cascade_nodes
+  gather_facts: true
+  any_errors_fatal: true
+  tasks:
+    - name: Require supported dedicated Linux environment
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.service_mgr == 'systemd'
+          - (ansible_facts.distribution == 'Debian' and ansible_facts.distribution_major_version == '13') or (ansible_facts.distribution == 'Ubuntu' and ansible_facts.distribution_version == '24.04')
+          - ansible_facts.architecture in ['x86_64', 'aarch64']
+          - ansible_facts.virtualization_type not in ['docker', 'lxc', 'openvz', 'container', 'podman']
+          - ansible_host in ansible_facts.all_ipv4_addresses
+        fail_msg: "Requires Debian 13 or Ubuntu 24.04, systemd, public IPv4 on the host and kernel-capable virtualization."
+
+    - name: Detect legacy PowerShell installation
+      ansible.builtin.stat:
+        path: /root/barehop
+      register: legacy
+
+    - name: Avoid overwriting legacy deployment
+      ansible.builtin.assert:
+        that: not legacy.stat.exists
+        fail_msg: "Legacy /root/barehop found. Use a clean VPS or migrate manually."
+
+- name: Install upstream on both nodes in parallel
+  hosts: cascade_nodes
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    upstream_base: https://raw.githubusercontent.com/bivlked/amneziawg-installer/b24191ba525e3ca894408bec0b718f58495403dd
+    staging: /var/tmp/barehop
+  tasks:
+    - name: Prepare private temporary directory
+      ansible.builtin.file:
+        path: "{{ staging }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Download pinned upstream installer
+      ansible.builtin.get_url:
+        url: "{{ upstream_base }}/install_amneziawg.sh"
+        dest: "{{ staging }}/install_amneziawg.sh"
+        mode: '0700'
+        force: true
+
+    - name: Initialize installation result
+      ansible.builtin.set_fact:
+        awg_ready: false
+
+    - name: Run installer and handle up to five requested reboots
+      ansible.builtin.include_tasks: tasks/install.yml
+      loop: "{{ range(1, 7) | list }}"
+      loop_control:
+        loop_var: install_attempt
+
+    - name: Require finished installation
+      ansible.builtin.assert:
+        that: awg_ready | bool
+
+    - name: Verify actual installed VPN address and service
+      ansible.builtin.command:
+        argv:
+          - ip
+          - -4
+          - -o
+          - addr
+          - show
+          - dev
+          - awg0
+      register: actual_address
+      changed_when: false
+
+    - name: Verify upstream state
+      ansible.builtin.stat:
+        path: /root/awg/setup_state
+      register: unfinished
+
+    - name: Verify server service
+      ansible.builtin.command: systemctl is-active awg-quick@awg0.service
+      changed_when: false
+
+    - name: Require matching subnet and completed state
+      ansible.builtin.assert:
+        that:
+          - (vpn_gateway ~ '/' ~ vpn_prefix ~ ' ') in actual_address.stdout
+          - not unfinished.stat.exists
+
+    - name: Detect actual AWG protocol generation
+      ansible.builtin.command:
+        argv: [grep, -qE, '^HeaderProtectionKey[[:space:]]*=', /etc/amnezia/amneziawg/awg0.conf]
+      register: generation
+      changed_when: false
+      failed_when: generation.rc not in [0, 1]
+
+    - name: Remember protocol generation
+      ansible.builtin.set_fact:
+        awg_generation: "{{ '3.1' if generation.rc == 0 else '2.0' }}"
+
+    - name: Remove temporary upstream installer
+      ansible.builtin.file:
+        path: "{{ staging }}"
+        state: absent
+
+- name: Create cascade
+  hosts: entry_node
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    upstream_base: https://raw.githubusercontent.com/bivlked/amneziawg-installer/b24191ba525e3ca894408bec0b718f58495403dd
+    exit_address: "{{ hostvars['exit_node'].ansible_host }}"
+    exit_gateway: "{{ hostvars['exit_node'].vpn_gateway }}"
+    guard_rule: "-i awg0 ! -o awg1 -m set ! --match-set ru dst -j DROP"
+    guard_command: "ipset create ru hash:net -exist; iptables -w -t mangle -C FORWARD {{ guard_rule }} || iptables -w -t mangle -I FORWARD 1 {{ guard_rule }}"
+  tasks:
+    - name: Require matching AWG protocol generation
+      ansible.builtin.assert:
+        that: awg_generation == hostvars['exit_node'].awg_generation
+        fail_msg: "AWG generations differ; use compatible installations."
+
+    - name: Set up cascade
+      ansible.builtin.include_tasks: tasks/cascade.yml

@@ -1,0 +1,231 @@
+---
+- name: Inspect existing cascade configuration
+  ansible.builtin.stat:
+    path: /etc/amnezia/amneziawg/awg1.conf
+  register: existing_conf
+
+- name: Inspect ownership marker (our routing unit)
+  ansible.builtin.stat:
+    path: /etc/systemd/system/awg-routing.service
+  register: routing_unit
+
+- name: Inspect routing unit contents if present
+  ansible.builtin.slurp:
+    src: /etc/systemd/system/awg-routing.service
+  register: current_unit
+  when: routing_unit.stat.exists
+
+- name: Refuse unrelated existing cascade
+  ansible.builtin.assert:
+    that:
+      - not routing_unit.stat.exists or 'Description=Barehop cascade routing' in (current_unit.content | default('') | b64decode)
+      - not existing_conf.stat.exists or routing_unit.stat.exists
+    fail_msg: "Existing awg1 or foreign routing unit. Refusing to overwrite; inspect manually."
+
+- name: Fetch pinned upstream guide on controller
+  ansible.builtin.uri:
+    url: "{{ upstream_base }}/CASCADE.md"
+    return_content: true
+  delegate_to: localhost
+  become: false
+  register: guide
+
+- name: Extract original routing script
+  ansible.builtin.set_fact:
+    routing_blocks: "{{ guide.content | regex_findall('(?ms)^```bash\\r?\\n(.*?)^```') | select('search', '# awg-routing.sh -') | list }}"
+
+- name: Verify upstream script shape
+  ansible.builtin.assert:
+    that:
+      - routing_blocks | length == 1
+      - "'CLIENT_SUBNET=' in routing_blocks[0]"
+      - "'AWG1_ENDPOINT=' in routing_blocks[0]"
+
+- name: Install prerequisites on entry
+  ansible.builtin.apt:
+    name: [curl, ipset]
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Check whether exit peer already exists
+  ansible.builtin.stat:
+    path: /root/awg/barehop-entry.conf
+  delegate_to: exit_node
+  register: exit_peer
+
+- name: Create peer with upstream manager
+  ansible.builtin.command:
+    argv: [bash, /root/awg/manage_amneziawg.sh, add, barehop-entry]
+  delegate_to: exit_node
+  no_log: true
+  when: not exit_peer.stat.exists
+
+- name: Read generated peer configuration
+  ansible.builtin.slurp:
+    src: /root/awg/barehop-entry.conf
+  delegate_to: exit_node
+  register: peer
+  no_log: true
+
+- name: Normalize client config for server-side tunnel
+  ansible.builtin.set_fact:
+    cascade_conf: >-
+      {{ peer.content | b64decode
+      | regex_replace('\r\n', '\n')
+      | regex_replace('(?m)^[ \t]*(DNS|Table)[ \t]*=.*\n?', '')
+      | regex_replace('(?m)^\[Interface\][ \t]*$', '[Interface]\nTable = off') }}
+  no_log: true
+
+- name: Validate generated peer
+  ansible.builtin.assert:
+    that:
+      - "'Table = off' in cascade_conf"
+      - "'PrivateKey' in cascade_conf"
+      - "'PublicKey' in cascade_conf"
+      - "'0.0.0.0/0' in cascade_conf"
+      - "cascade_conf is search('(?m)^Endpoint[ \\t]*=[ \\t]*' ~ (exit_address | regex_escape) ~ ':[0-9]+[ \\t]*$')"
+  no_log: true
+
+- name: Read existing tunnel without exposing keys
+  ansible.builtin.slurp:
+    src: /etc/amnezia/amneziawg/awg1.conf
+  register: old_conf
+  when: existing_conf.stat.exists
+  no_log: true
+
+- name: Require identical config on repeated deployment
+  ansible.builtin.assert:
+    that: (old_conf.content | b64decode | trim) == (cascade_conf | trim)
+    fail_msg: "Existing tunnel differs; refusing to replace it."
+  when: existing_conf.stat.exists
+  no_log: true
+
+- name: Install routing script from pinned upstream guide
+  ansible.builtin.copy:
+    dest: /root/awg/awg-routing.sh
+    owner: root
+    group: root
+    mode: '0700'
+    validate: /bin/bash -n %s
+    content: >-
+      {{ routing_blocks[0]
+      | regex_replace('(?m)^CLIENT_SUBNET=.*$', 'CLIENT_SUBNET="' ~ vpn_subnet ~ '"')
+      | regex_replace('(?m)^AWG1_ENDPOINT=.*$', 'AWG1_ENDPOINT="' ~ exit_address ~ '"') }}
+
+- name: Install independent fail-closed guard for boot
+  ansible.builtin.file:
+    path: /etc/systemd/system/awg-quick@awg0.service.d
+    state: directory
+    mode: '0755'
+
+- name: Apply live guard before cascade is enabled
+  ansible.builtin.shell: "{{ guard_command }}"
+  args:
+    executable: /bin/bash
+  changed_when: false
+
+- name: Persist guard inline in systemd drop-in
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/awg-quick@awg0.service.d/barehop.conf
+    mode: '0644'
+    content: |
+      [Service]
+      ExecStartPre=/bin/sh -ec "{{ guard_command }}"
+
+- name: Install routing service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/awg-routing.service
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Barehop cascade routing
+      Wants=network-online.target
+      Requires=awg-quick@awg0.service awg-quick@awg1.service
+      After=network-online.target awg-quick@awg0.service awg-quick@awg1.service
+      PartOf=awg-quick@awg0.service awg-quick@awg1.service
+
+      [Service]
+      Type=oneshot
+      ExecStart=/root/awg/awg-routing.sh
+
+      [Install]
+      WantedBy=multi-user.target awg-quick@awg0.service awg-quick@awg1.service
+
+- name: Install tunnel configuration
+  ansible.builtin.copy:
+    dest: /etc/amnezia/amneziawg/awg1.conf
+    owner: root
+    group: root
+    mode: '0600'
+    content: "{{ cascade_conf }}"
+  no_log: true
+
+- name: Enable tunnel
+  ansible.builtin.systemd_service:
+    name: awg-quick@awg1.service
+    daemon_reload: true
+    enabled: true
+    state: started
+
+- name: Check tunnel peer reachability
+  ansible.builtin.command:
+    argv: [ping, -I, awg1, -c, '1', -W, '2', "{{ exit_gateway }}"]
+  register: tunnel_ping
+  until: tunnel_ping.rc == 0
+  retries: 12
+  delay: 3
+  changed_when: false
+
+- name: Enable and apply routing
+  ansible.builtin.systemd_service:
+    name: awg-routing.service
+    enabled: true
+    state: restarted
+
+- name: Install network list refresh timer
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/awg-routing.timer
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Refresh Russian networks for Barehop
+
+      [Timer]
+      OnCalendar=daily
+      Persistent=true
+
+      [Install]
+      WantedBy=timers.target
+
+- name: Enable timer
+  ansible.builtin.systemd_service:
+    name: awg-routing.timer
+    daemon_reload: true
+    enabled: true
+    state: started
+
+- name: Verify route table
+  ansible.builtin.command: ip -4 route show table 100
+  register: route_table
+  changed_when: false
+
+- name: Verify marked route selection
+  ansible.builtin.command: ip -4 route get 1.1.1.1 mark 0x1
+  register: route_probe
+  changed_when: false
+
+- name: Verify boot guard is present
+  ansible.builtin.command: "iptables -w -t mangle -C FORWARD {{ guard_rule }}"
+  changed_when: false
+
+- name: Require expected routing and guard
+  ansible.builtin.assert:
+    that:
+      - "'default dev awg1' in route_table.stdout"
+      - "'unreachable default' in route_table.stdout"
+      - "'dev awg1' in route_probe.stdout"
+
+- name: Deployment result
+  ansible.builtin.debug:
+    msg: "Cascade configured. Peer ping and marked route verified. Test real client traffic, reboot and exit outage before relying on it."
