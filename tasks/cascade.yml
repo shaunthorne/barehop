@@ -46,7 +46,8 @@
     name: [curl, ipset]
     state: present
     update_cache: true
-    cache_valid_time: 3600
+    # Upstream deletes /var/lib/apt/lists/* at the end of installation.
+    cache_valid_time: 0
 
 - name: Check whether exit peer already exists
   ansible.builtin.stat:
