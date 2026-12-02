@@ -3,22 +3,50 @@
   hosts: localhost
   connection: local
   gather_facts: false
-  vars_prompt:
-    - name: entry_ip
-      prompt: ENTRY public IPv4
-      private: false
-    - name: entry_subnet
-      prompt: ENTRY VPN network (CIDR)
-      default: 172.16.17.0/24
-      private: false
-    - name: exit_ip
-      prompt: EXIT public IPv4
-      private: false
-    - name: exit_subnet
-      prompt: EXIT VPN network (CIDR)
-      default: 172.16.61.0/24
-      private: false
   tasks:
+    - name: Read optional .env without executing shell code
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - -c
+          - |
+            import json, pathlib, sys
+            path = pathlib.Path(sys.argv[1])
+            values = {}
+            allowed = {"ENTRY_IP", "ENTRY_SUBNET", "EXIT_IP", "EXIT_SUBNET"}
+            if path.exists():
+                for num, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    key, sep, value = line.partition("=")
+                    key = key.strip()
+                    if not sep or key not in allowed or key in values:
+                        sys.exit(f".env line {num}: expected a unique supported KEY=VALUE")
+                    value = value.strip()
+                    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                        value = value[1:-1]
+                    values[key] = value
+            print(json.dumps(values))
+          - "{{ playbook_dir }}/.env"
+      register: dotenv_read
+      changed_when: false
+
+    - name: Initialize deployment parameters
+      ansible.builtin.set_fact:
+        dotenv_values: "{{ dotenv_read.stdout | from_json }}"
+        deployment_inputs: {}
+
+    - name: Resolve deployment parameters
+      ansible.builtin.include_tasks: tasks/input.yml
+      loop:
+        - { name: entry_ip, env: ENTRY_IP, prompt: ENTRY public IPv4, fallback: '' }
+        - { name: entry_subnet, env: ENTRY_SUBNET, prompt: ENTRY VPN network (CIDR), fallback: '172.16.17.0/24' }
+        - { name: exit_ip, env: EXIT_IP, prompt: EXIT public IPv4, fallback: '' }
+        - { name: exit_subnet, env: EXIT_SUBNET, prompt: EXIT VPN network (CIDR), fallback: '172.16.61.0/24' }
+      loop_control:
+        loop_var: input_spec
+
     - name: Validate and normalize IPv4 inputs
       ansible.builtin.command:
         argv:
@@ -26,8 +54,13 @@
           - -c
           - |
             import ipaddress as ip, json, sys
-            a, b = [ip.IPv4Address(x) for x in (sys.argv[1], sys.argv[3])]
-            n, m = [ip.IPv4Network(x, strict=True) for x in (sys.argv[2], sys.argv[4])]
+            parsed = []
+            for name, value, parser in zip(("ENTRY_IP","ENTRY_SUBNET","EXIT_IP","EXIT_SUBNET"), sys.argv[1:], (ip.IPv4Address, ip.IPv4Network, ip.IPv4Address, ip.IPv4Network)):
+                try:
+                    parsed.append(parser(value))
+                except ValueError as exc:
+                    sys.exit(f"{name}: {exc}")
+            a, n, b, m = parsed
             if a == b or not all(x.is_global for x in (a,b)):
                 sys.exit("Two distinct public IPv4 addresses required")
             if n.overlaps(m) or any(x in y for x in (a,b) for y in (n,m)):
@@ -39,10 +72,10 @@
             print(json.dumps([dict(address=str(addr), subnet=str(net),
               gateway=str(net.network_address+1), prefix=net.prefixlen)
               for addr,net in ((a,n),(b,m))]))
-          - "{{ entry_ip }}"
-          - "{{ entry_subnet }}"
-          - "{{ exit_ip }}"
-          - "{{ exit_subnet }}"
+          - "{{ deployment_inputs.entry_ip }}"
+          - "{{ deployment_inputs.entry_subnet }}"
+          - "{{ deployment_inputs.exit_ip }}"
+          - "{{ deployment_inputs.exit_subnet }}"
       register: validated
       changed_when: false
 
@@ -88,6 +121,10 @@
           - ansible_facts.virtualization_type not in ['docker', 'lxc', 'openvz', 'container', 'podman']
           - ansible_host in ansible_facts.all_ipv4_addresses
         fail_msg: "Requires Debian 13 or Ubuntu 24.04, systemd, public IPv4 on the host and kernel-capable virtualization."
+
+    - name: Report VPS resources before installation
+      ansible.builtin.debug:
+        msg: "CPU={{ ansible_facts.processor_vcpus | default('?') }}, RAM={{ ansible_facts.memtotal_mb | default('?') }} MiB, swap={{ ansible_facts.swaptotal_mb | default('?') }} MiB, kernel={{ ansible_facts.kernel }}"
 
     - name: Detect legacy PowerShell installation
       ansible.builtin.stat:

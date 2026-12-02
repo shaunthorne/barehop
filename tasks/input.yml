@@ -1,0 +1,14 @@
+---
+- name: Resolve explicit or saved value
+  ansible.builtin.set_fact:
+    input_value: "{{ lookup('ansible.builtin.vars', input_spec.name, default=dotenv_values.get(input_spec.env, '')) | string | trim }}"
+
+- name: Ask only for missing parameter
+  ansible.builtin.pause:
+    prompt: "{{ input_spec.prompt }}{{ (' [' ~ input_spec.fallback ~ ']') if input_spec.fallback else '' }}"
+  register: entered
+  when: input_value == ''
+
+- name: Save resolved parameter
+  ansible.builtin.set_fact:
+    deployment_inputs: "{{ deployment_inputs | combine({input_spec.name: (input_value if input_value != '' else (entered.user_input | trim | default(input_spec.fallback, true)))}) }}"

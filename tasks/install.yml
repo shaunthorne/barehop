@@ -2,6 +2,10 @@
 - name: Execute upstream stage if not finished
   when: not (awg_ready | bool)
   block:
+    - name: Report installer attempt and live log location
+      ansible.builtin.debug:
+        msg: "Attempt {{ install_attempt }}/6 on {{ inventory_hostname }}. Live log: /root/awg/install_amneziawg.log (tail -f on VPS)."
+
     - name: Run pinned installer (output hidden to protect generated secrets)
       ansible.builtin.command:
         argv:
@@ -16,6 +20,10 @@
       register: upstream_result
       no_log: true
       failed_when: false
+
+    - name: Report installer duration and return code
+      ansible.builtin.debug:
+        msg: "Attempt {{ install_attempt }}: rc={{ upstream_result.rc | default('unknown') }}, elapsed={{ upstream_result.delta | default('unknown') }}"
 
     - name: Check installer exit code
       ansible.builtin.assert:
@@ -34,6 +42,12 @@
       ansible.builtin.reboot:
         reboot_timeout: 300
         post_reboot_delay: 10
+      register: reboot_result
+      when: upstream_result.rc == 75
+
+    - name: Report reboot duration
+      ansible.builtin.debug:
+        msg: "Reboot elapsed={{ reboot_result.elapsed | default('unknown') }} s"
       when: upstream_result.rc == 75
 
     - name: Record successful exit
